@@ -78,6 +78,45 @@ static inline void backoff_link(int spin)
     }
 }
 
+/*
+ * Always returns 0, but neither the compiler nor the core can know that: the
+ * result carries a data dependency on p.
+ *
+ * Why the hot paths route the cached node pointer through it: a locked
+ * read-modify-write needs its cache line in the modified state, and the core
+ * requests the line as soon as the address is known, while the instruction
+ * itself cannot execute before every older memory access has completed (a
+ * locked instruction is a full barrier). With the node pointer cached in
+ * thread-local storage the address is known at once, so the request goes out
+ * while the previous operation's slot access is still in flight; under
+ * contention the line arrives, is stolen by another thread's fetch-add, and has
+ * to be fetched again when the instruction finally executes. Measured on a
+ * 16-core Zen 5 at 8 threads: 1.5 demand fills per fetch-add instead of 1, and
+ * the wasted transfers slow every other thread's fetch-add as well.
+ *
+ * Each operation therefore ends by storing dep from its last memory result
+ * (the CAS's old value or the loaded item), and the next operation ORs dep
+ * into the node pointer before the fetch-add. The address, and with it the
+ * request, now depends on the previous access having completed, and the
+ * fetch-add executes as soon as the line arrives. A fence in front of the
+ * fetch-add does the opposite (the address is ready even longer before the
+ * instruction) and measures slower. Cost: two ALU instructions and one
+ * thread-local store per operation, 4 to 5 percent single-threaded; gain: 40
+ * percent at 8 threads.
+ */
+static inline uintptr_t faaq_dep(void const* p)
+{
+    uintptr_t d = (uintptr_t)p;
+#if defined(__x86_64__)
+    __asm__("andq $0, %0" : "+r"(d));
+#elif defined(__aarch64__)
+    __asm__("and %0, %0, xzr" : "+r"(d));
+#else
+    d = 0; // no dependency on this target; still correct
+#endif
+    return d;
+}
+
 // A dequeuer that gives up waiting for a slow enqueuer poisons the slot with
 // this address so the enqueuer's CAS fails and it claims a fresh index. A
 // private static object can never equal a caller's item.
@@ -100,6 +139,7 @@ typedef struct
     Node_t*         last_tail;
     size_t          enq_seen; // lower bound of last_head->enqidx seen on this node
     size_t          deq_last; // last index claimed on last_head (speculation)
+    uintptr_t       dep;      // always 0; see faaq_dep()
 } faaq_slot_t;
 
 typedef struct
@@ -459,7 +499,7 @@ void faa_queue_enqueue(FAAArrayQueue_t* q, void* item)
         return;
     }
     faaq_slot_t* const s     = &faaq_tls.slots[0];
-    Node_t* const      ltail = s->last_tail;
+    Node_t* const      ltail = (Node_t*)((uintptr_t)s->last_tail | s->dep); // see faaq_dep()
     if (ltail == nullptr) {
         enqueue_reattach(q, item);
         return;
@@ -479,6 +519,7 @@ void faa_queue_enqueue(FAAArrayQueue_t* q, void* item)
                                                 memory_order_release,
                                                 memory_order_relaxed)) {
         // ltail stays cached (and protected) for the next call.
+        s->dep = faaq_dep(expected);
         return;
     }
     // A dequeuer gave up on this slot and poisoned it: claim a new index.
@@ -583,7 +624,7 @@ void* faa_queue_dequeue(FAAArrayQueue_t* q)
         return dequeue_miss(q);
     }
     faaq_slot_t* const s     = &faaq_tls.slots[0];
-    Node_t* const      lhead = s->last_head;
+    Node_t* const      lhead = (Node_t*)((uintptr_t)s->last_head | s->dep); // see faaq_dep()
     if (lhead == nullptr) {
         return dequeue_reattach(q);
     }
@@ -623,5 +664,6 @@ void* faa_queue_dequeue(FAAArrayQueue_t* q)
     if (item == nullptr) {
         return dequeue_wait(q, lhead, idx, physical_idx, speculative);
     }
+    s->dep = faaq_dep(item);
     return item;
 }

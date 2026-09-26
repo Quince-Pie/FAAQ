@@ -109,15 +109,16 @@ Reclaimed nodes are cached per thread (`FAAQ_NODE_CACHE_CAPACITY`, default 256) 
 
 ## What is different from the original FAAArrayQueue
 
-Three things, each measured on its own (see the comparison below):
+Four things, each measured on its own (see the comparison below):
 
   * **Cached protection.** A thread keeps its hazard pointers on the head and tail nodes it last used, so the protect-validate sequence (with its seq_cst fence) runs only when it moves to another node, not on every operation.
   * **No hot-line read on the pop side.** The empty check compares `deqidx` with `enqidx`, and `enqidx` is the line every enqueuer hammers. It only grows, so a value read earlier on the same node is a lower bound: while `deqidx` is below it the queue is provably non-empty and the read is skipped.
   * **Speculative claim** (`FAAQ_SPEC_CLAIM`, default 16). Under contention the pop's `deqidx` load and its fetch-add each miss on the same line, because other dequeuers steal it in between. When the last `enqidx` a thread saw lies more than the slack beyond its own last claimed index, producer-claimed items provably lie ahead and the dequeue claims with the fetch-add alone. An overshoot (other dequeuers consumed the slack) shows up as an empty slot, is poisoned immediately, and the next attempt takes the checked path; linearizability is unchanged because a claimed index is handled exactly as a claimed-but-not-yet-stored slot already was.
+  * **The fetch-add's address waits for the previous access.** A locked read-modify-write needs its line in the modified state, and the core requests the line as soon as the address is known, while the instruction cannot execute before every older memory access has completed. With the node pointer cached in the thread, the address is known at once, so the request went out while the previous operation's slot access was still in flight, and under contention the line arrived, was stolen by another thread's fetch-add, and had to be fetched again: hardware counters showed 1.5 demand fills per fetch-add. Each operation now ends by storing a zero that data-depends on its last memory result (`faaq_dep()`, an `and` the compiler cannot see through), and the next operation ORs it into the node pointer, so the request is issued when the fetch-add can execute. Worth 40 percent at 8 threads in the random mix and 48 percent in the pairs workload, for 4 to 5 percent single-threaded. A fence in front of the fetch-add does the opposite (the address is ready even longer before the instruction) and measures slower, which is why the fence-based attempts listed below never helped.
 
-The hot paths of both operations are call-free: every slow path (slot miss, re-protecting the cached node, node full, node drained, waiting for a pending slot) lives in an out-of-line helper that finishes by re-entering the operation, which the compiler turns into a tail jump. The fast dequeue is 20 instructions with no stack frame and no saved register; the fast enqueue inlines into its caller as 11 instructions from the queue-id compare to the CAS.
+The hot paths of both operations are call-free: every slow path (slot miss, re-protecting the cached node, node full, node drained, waiting for a pending slot) lives in an out-of-line helper that finishes by re-entering the operation, which the compiler turns into a tail jump. The fast dequeue is 28 instructions with no stack frame and no saved register; the fast enqueue is 17 instructions from the queue-id compare to the CAS.
 
-Things that were tried and measured as useless or harmful on this code, so they are not in it: pacing the fetch-adds by observed contention, a per-operation fence, tighter or delayed polling of pending slots, consumer hold-off heuristics, backoff on empty pops, validating the cached node against the live head/tail pointer, alternative node alignments, and shorter reclamation scan intervals.
+Things that were tried and measured as useless or harmful on this code, so they are not in it: pacing the fetch-adds by observed contention; fences at any of six placements around the fetch-add and the slot access; a load or a `pause` in front of the fetch-add; write-intent prefetches of the counter or slot lines; a plain store or an exchange instead of the slot CAS (same throughput: the line transfer just moves to the next locked instruction); node layouts with the counters in a separate page, packed like xenium's, or placed after the items; other slot-map strides and a bit-reversed slot map; node sizes other than 512; disabling the node cache or zeroing nodes with `rep stos`; tighter or delayed polling of pending slots; consumer hold-off heuristics; backoff on empty pops; validating the cached node against the live head/tail pointer; and shorter reclamation scan intervals.
 
 ## Building and testing
 
@@ -155,26 +156,26 @@ make bench_xenium XENIUM_DIR=/path/to/xenium
 make compare-xenium XENIUM_DIR=/path/to/xenium > compare.csv
 ```
 
-Results on a Ryzen 9 9950X3D (one thread per physical core, pinned, 2 s runs, medians of 5 interleaved repetitions, spread within ±1 percent unless noted, both sides built with `-O3 -flto -fomit-frame-pointer`), in M ops/s. `x-hp` is xenium with hazard pointers, `x-qsbr` with quiescent-state-based reclamation; the other three xenium reclaimers (EBR, NEBR, DEBRA) score between those two or below.
+Results on a Ryzen 9 9950X3D (one thread per physical core, pinned, 2 s runs, medians of 3 interleaved repetitions, spread within 5 percent, both sides built with `-O3 -flto -fomit-frame-pointer`), in M ops/s. `x-hp` is xenium with hazard pointers, `x-qsbr` with quiescent-state-based reclamation; the other three xenium reclaimers (EBR, NEBR, DEBRA) score between those two or below.
 
 | workload | threads | ours | x-hp | x-qsbr | ours / best xenium |
 |---|---|---|---|---|---|
-| sym | 1 | 174.9 | 59.7 | 108.2 | 1.57x (NEBR 111.2) |
-| sym | 2 | 71.4 | 47.8 | 51.2 | 1.40x |
-| sym | 4 | 73.8 | 61.0 | 48.2 | 1.21x |
-| sym | 8 | 73.3 | 66.2 | 47.4 | 1.11x |
-| sym | 16 | 43.9 | 40.4 | 30.1 | 1.09x |
-| mix | 1 | 162.6 | 63.6 | 103.6 | 1.54x (NEBR 105.4) |
-| mix | 2 | 85.4 | 63.6 | 60.6 | 1.34x |
-| mix | 4 | 90.6 | 90.1 | 58.6 | 1.01x |
-| mix | 8 | 88.7 | 109.5 | 60.0 | 0.81x |
-| mix | 16 | 60.6 | 77.9 | 42.1 | 0.78x |
-| pc | 2 | 42.3 | 31.2 | 35.7 | 1.18x (NEBR 35.8) |
-| pc | 4 | 43.3 | 55.9 | 34.8 | 0.77x |
-| pc | 8 | 42.1 | 62.2 | 36.5 | 0.68x |
-| pc | 16 | 25.0 | 29.1 | 25.2 | 0.86x |
+| sym | 1 | 164.7 | 59.3 | 109.4 | 1.48x (NEBR 111.0) |
+| sym | 2 | 73.3 | 47.8 | 50.7 | 1.44x (QSBR 50.7) |
+| sym | 4 | 97.8 | 61.0 | 48.3 | 1.60x |
+| sym | 8 | 108.0 | 66.1 | 47.4 | 1.63x |
+| sym | 16 | 61.7 | 40.3 | 30.3 | 1.53x |
+| mix | 1 | 153.0 | 63.2 | 105.4 | 1.44x (NEBR 106.2) |
+| mix | 2 | 105.4 | 63.4 | 60.8 | 1.66x |
+| mix | 4 | 121.0 | 90.5 | 58.7 | 1.34x |
+| mix | 8 | 123.6 | 109.5 | 60.0 | 1.13x |
+| mix | 16 | 82.0 | 77.7 | 42.1 | 1.06x |
+| pc | 2 | 45.2 | 31.6 | 36.0 | 1.26x (QSBR 36.0) |
+| pc | 4 | 45.1 | 55.2 | 34.7 | 0.82x |
+| pc | 8 | 52.0 | 63.0 | 36.7 | 0.83x |
+| pc | 16 | 27.1 | 30.2 | 25.1 | 0.89x |
 
-Reading: against xenium's fence-free reclaimers (QSBR, NEBR, EBR, DEBRA), which pay the same per-operation cost we do, this queue is 1.1x to 1.6x faster than the best of them at every point but the throttled split at 16 threads, where they and ours are within 4 percent of each other, and up to 2.2x faster than the slowest of them. xenium's hazard-pointer variant is the slowest of the five single-threaded (a seq_cst fence per operation) but the fastest under contention, and it holds three regions: the random mix at 8 and 16 threads, and the throttled producer/consumer split at 4, 8 and 16 threads. The latter is a regime artifact of that workload: sampling the queue occupancy shows xenium-HP sitting at the 8192-item cap (its slower pop keeps the queue full, so producers idle on the driver's throttle and pops never wait) while every other variant, ours included, sits near empty. The mix gap is real. Hardware counters at 8 threads show the same cycle budget, xenium-HP retiring 111 instructions per operation at IPC 0.28 against our 46 at IPC 0.09, i.e. we stall more per access on the contended lines; giving our queue the same per-operation fence, or any of the other mechanisms listed above, makes ours slower, so the cause is not the fence itself and was not isolated.
+Reading: this queue leads xenium's best reclaimer at every point of the pairs and random-mix workloads, by 1.06x to 1.66x, and leads its fence-free reclaimers (QSBR, NEBR, EBR, DEBRA), which pay the same per-operation cost we do, by 1.06x to 2.27x everywhere. It trails xenium's hazard-pointer variant only in the throttled producer/consumer split at 4, 8 and 16 threads. That split is paced by the driver's in-flight counter, a third contended line that every operation on either side updates, and by whichever side is slower: xenium-HP's pop is its slower side, so its queue sits at the 8192-item cap, its producers idle on the throttle and its consumers never see an empty queue; our push is our slower side (a fetch-add and a CAS on lines other cores own), so the queue sits empty and the producers set the pace. On this workload a bounded exponential backoff on empty pops gains nothing, peeking at the head slot before reading `enqidx` gains 4 percent here and costs 6 in the mix, and speculation margins other than 16 lose more than they gain, so none of them is in the code. The mix deficit reported here earlier was the address-generation effect described above, found by counting demand fills per operation (2.46 against xenium's 1.73 with the same two contended accesses) and confirmed by instruction-level sampling of the fill and cycle events; removing it also removed the pairs deficit at 4 threads and above. xenium's hazard-pointer variant is the slowest of the five single-threaded and the fastest under contention, but its per-operation fence is not what makes it fast (removing it changes nothing): its guard merely happens to load the node pointer after the fence, which is the same effect this queue now gets from a data dependency.
 
 ## References
 

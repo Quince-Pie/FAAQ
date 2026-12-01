@@ -1,6 +1,8 @@
 #include "faaq.h"
 
 #include <stdatomic.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,6 +46,35 @@
 #endif
 
 static_assert(FAAQ_TLS_SLOTS >= 1, "need at least one slot");
+static_assert(FAA_BUFFER_SIZE < UINT32_MAX / 2, "FAA_BUFFER_SIZE must fit in uint32_t");
+
+#if defined(__has_c_attribute)
+#    if __has_c_attribute(gnu::zero_call_used_regs) && !defined(__clang__)
+#        define FAAQ_NO_ZERO_REGS [[gnu::zero_call_used_regs("skip")]]
+#    else
+#        define FAAQ_NO_ZERO_REGS
+#    endif
+#    if __has_c_attribute(gnu::noinline)
+#        define FAAQ_NOINLINE [[gnu::noinline]]
+#    else
+#        define FAAQ_NOINLINE __attribute__((noinline))
+#    endif
+#    if __has_c_attribute(gnu::cold)
+#        define FAAQ_COLD [[gnu::cold]]
+#    else
+#        define FAAQ_COLD __attribute__((cold))
+#    endif
+#    if __has_c_attribute(gnu::destructor)
+#        define FAAQ_DTOR [[gnu::destructor]]
+#    else
+#        define FAAQ_DTOR __attribute__((destructor))
+#    endif
+#else
+#    define FAAQ_NO_ZERO_REGS
+#    define FAAQ_NOINLINE __attribute__((noinline))
+#    define FAAQ_COLD     __attribute__((cold))
+#    define FAAQ_DTOR     __attribute__((destructor))
+#endif
 
 // ----------------------------------------------------------------------------
 // Helpers
@@ -132,14 +163,17 @@ alignas(64) static unsigned char faaq_taken_storage[64];
 
 typedef struct
 {
-    uint64_t        qid;         // 0 = free
-    hazptr_holder_t head_holder; // protects last_head while it is non-null
-    hazptr_holder_t tail_holder; // protects last_tail while it is non-null
+    uint64_t        qid;            // 0 = free
     Node_t*         last_head;
     Node_t*         last_tail;
-    size_t          enq_seen; // lower bound of last_head->enqidx seen on this node
-    size_t          deq_last; // last index claimed on last_head (speculation)
-    uintptr_t       dep;      // always 0; see faaq_dep()
+    uintptr_t       dep;            // always 0; see faaq_dep()
+    uint32_t        enq_seen;       // lower bound of last_head->enqidx seen on this node
+    uint32_t        deq_last;       // last index claimed on last_head (speculation)
+    uint32_t        last_empty_deq; // last deqidx that observed empty on last_head
+    uint32_t        enq_next;       // expected next enqidx on last_tail (contended check)
+    uint8_t         enq_contended;  // 1 if previous enqueue saw idx != enq_next
+    hazptr_holder_t head_holder;    // protects last_head while it is non-null
+    hazptr_holder_t tail_holder;    // protects last_tail while it is non-null
 } faaq_slot_t;
 
 typedef struct
@@ -158,7 +192,39 @@ static thread_local faaq_tls_t faaq_tls;
 
 static _Atomic(uint64_t) faaq_next_id = 1;
 
-// --- Node cache ---
+// --- Node cache & wait-free O(1) cross-thread ring ---
+//
+// In dedicated producer/consumer workloads (pc), consumers retire every node
+// while producers allocate every node, so a purely thread-local cache misses
+// 100% of the time on producers and thrashes cross-thread malloc/free.
+// Reclaimers pre-zero items[] off the enqueue_full critical path and publish
+// excess nodes into cache-line-isolated ring slots (nullptr <-> node, immune
+// to ABA); producers pop warm zeroed nodes in O(1) before falling back to
+// aligned_alloc. Disabled completely when FAAQ_NODE_CACHE_CAPACITY == 0 so
+// ASan fuzz builds exercise immediate free() on every retirement.
+
+#if FAAQ_NODE_CACHE_CAPACITY > 0
+#    define FAAQ_GLOBAL_POOL_SIZE 64u
+typedef struct
+{
+    alignas(64) _Atomic(Node_t*) ptr;
+} faaq_pool_slot_t;
+
+static faaq_pool_slot_t            faaq_global_pool[FAAQ_GLOBAL_POOL_SIZE];
+alignas(64) static _Atomic(size_t) faaq_global_push_idx;
+alignas(64) static _Atomic(size_t) faaq_global_pop_idx;
+
+FAAQ_DTOR static void faaq_global_pool_dtor(void)
+{
+    for (size_t i = 0; i < FAAQ_GLOBAL_POOL_SIZE; i++) {
+        Node_t* n =
+            atomic_exchange_explicit(&faaq_global_pool[i].ptr, nullptr, memory_order_acquire);
+        if (n) {
+            free(n);
+        }
+    }
+}
+#endif
 
 // HP reclamation callback: the node is unreachable and unprotected.
 static void node_reclaim(hazptr_obj_t* obj)
@@ -166,23 +232,56 @@ static void node_reclaim(hazptr_obj_t* obj)
     if (!obj) {
         return;
     }
-    Node_t*     node = (Node_t*)obj;
-    faaq_tls_t* t    = &faaq_tls;
-    if (!t->exiting && t->node_count < FAAQ_NODE_CACHE_CAPACITY) {
-        t->nodes[t->node_count++] = node;
-    } else {
-        free(node);
+    Node_t* node = (Node_t*)obj;
+#if FAAQ_NODE_CACHE_CAPACITY > 0
+    faaq_tls_t* t = &faaq_tls;
+    if (!t->exiting) {
+        memset((void*)node->items, 0, sizeof(node->items));
+        if (t->registered && t->node_count < 4 && t->node_count < FAAQ_NODE_CACHE_CAPACITY) {
+            t->nodes[t->node_count++] = node;
+            return;
+        }
+        size_t const idx =
+            atomic_fetch_add_explicit(&faaq_global_push_idx, 1, memory_order_relaxed) &
+            (FAAQ_GLOBAL_POOL_SIZE - 1u);
+        Node_t* expected = nullptr;
+        if (atomic_compare_exchange_strong_explicit(&faaq_global_pool[idx].ptr,
+                                                    &expected,
+                                                    node,
+                                                    memory_order_release,
+                                                    memory_order_relaxed)) {
+            return;
+        }
+        if (t->registered && t->node_count < FAAQ_NODE_CACHE_CAPACITY) {
+            t->nodes[t->node_count++] = node;
+            return;
+        }
     }
+#endif
+    free(node);
 }
 
 // Returns nullptr on allocation failure.
 static Node_t* node_new(void* initial_item)
 {
+    Node_t* node   = nullptr;
+    bool    zeroed = false;
+#if FAAQ_NODE_CACHE_CAPACITY > 0
     faaq_tls_t* t = &faaq_tls;
-    Node_t*     node;
     if (t->node_count > 0) {
-        node = t->nodes[--t->node_count];
+        node   = t->nodes[--t->node_count];
+        zeroed = true;
     } else {
+        size_t const idx =
+            atomic_fetch_add_explicit(&faaq_global_pop_idx, 1, memory_order_relaxed) &
+            (FAAQ_GLOBAL_POOL_SIZE - 1u);
+        node = atomic_exchange_explicit(&faaq_global_pool[idx].ptr, nullptr, memory_order_acquire);
+        if (node != nullptr) {
+            zeroed = true;
+        }
+    }
+#endif
+    if (node == nullptr) {
         node = aligned_alloc(FAA_ALIGNMENT, ALIGNED_SIZE(sizeof(Node_t)));
         if (!node) {
             return nullptr;
@@ -201,7 +300,7 @@ static Node_t* node_new(void* initial_item)
     } else {
         atomic_init(&node->enqidx, 0);
     }
-    if (start_idx < FAA_BUFFER_SIZE) {
+    if (!zeroed && start_idx < FAA_BUFFER_SIZE) {
         memset((void*)&node->items[start_idx],
                0,
                (FAA_BUFFER_SIZE - start_idx) * sizeof(node->items[0]));
@@ -283,7 +382,7 @@ static void faaq_register_thread(faaq_tls_t* t)
 
 // --- Slot lookup ---
 
-__attribute__((noinline, cold)) static void slot_lookup_slow(FAAArrayQueue_t const* q)
+FAAQ_NOINLINE FAAQ_COLD static void slot_lookup_slow(FAAArrayQueue_t const* q)
 {
     faaq_tls_t*    t     = &faaq_tls;
     faaq_slot_t*   slots = t->slots;
@@ -314,7 +413,7 @@ __attribute__((noinline, cold)) static void slot_lookup_slow(FAAArrayQueue_t con
     memmove(&slots[1], &slots[0], (size_t)victim * sizeof(faaq_slot_t));
 
     faaq_slot_t* s = &slots[0];
-    *s             = (faaq_slot_t){.qid = id};
+    *s             = (faaq_slot_t){.qid = id, .last_empty_deq = UINT32_MAX};
     hazptr_holder_init(&s->head_holder);
     hazptr_holder_init(&s->tail_holder);
 }
@@ -330,13 +429,13 @@ static inline bool slot_attached(FAAArrayQueue_t const* q)
     return __builtin_expect(faaq_tls.slots[0].qid == q->id, 1);
 }
 
-__attribute__((noinline, cold)) static void enqueue_miss(FAAArrayQueue_t* q, void* item)
+FAAQ_NOINLINE FAAQ_COLD static void enqueue_miss(FAAArrayQueue_t* q, void* item)
 {
     slot_lookup_slow(q);
     faa_queue_enqueue(q, item);
 }
 
-__attribute__((noinline, cold)) static void* dequeue_miss(FAAArrayQueue_t* q)
+FAAQ_NOINLINE FAAQ_COLD static void* dequeue_miss(FAAArrayQueue_t* q)
 {
     slot_lookup_slow(q);
     return faa_queue_dequeue(q);
@@ -415,24 +514,24 @@ void faa_queue_destroy(FAAArrayQueue_t* q, void (*free_payload)(void*))
 /*
  * The slow paths of both operations are kept out of line and end by
  * re-entering the operation (a tail call the compiler turns into a jump, so no
- * stack grows). That is the retry loop of the original algorithm, but the hot
- * paths carry no stack frame and no callee-saved register: from the codegen,
- * seven of the twenty-four instructions of the old dequeue fast path were frame
- * and register bookkeeping for the transition paths alone.
+ * stack grows). Breaking direct self-recursion via enqueue_retry lets -flto
+ * inline the fast enqueue entry while keeping faa_queue_dequeue frame-free.
  */
 
-__attribute__((noinline, cold)) static void enqueue_reattach(FAAArrayQueue_t* q, void* item)
+FAAQ_NOINLINE FAAQ_COLD static void enqueue_reattach(FAAArrayQueue_t* q, void* item)
 {
     faaq_slot_t* const s = &faaq_tls.slots[0];
     Node_t*            ltail;
     HAZPTR_PROTECT(ltail, &s->tail_holder, &q->tail);
-    s->last_tail = ltail;
+    s->last_tail     = ltail;
+    s->enq_next      = 0;
+    s->enq_contended = 0;
     faa_queue_enqueue(q, item);
 }
 
 // The cached node is full: link a new node carrying the item, or follow the
 // successor another enqueuer linked, then retry.
-__attribute__((noinline)) static void
+FAAQ_NOINLINE static void
 enqueue_full(FAAArrayQueue_t* q, void* item, Node_t* ltail, size_t idx)
 {
     faaq_slot_t* const     s = &faaq_tls.slots[0];
@@ -488,7 +587,12 @@ enqueue_full(FAAArrayQueue_t* q, void* item, Node_t* ltail, size_t idx)
     faa_queue_enqueue(q, item);
 }
 
-void faa_queue_enqueue(FAAArrayQueue_t* q, void* item)
+FAAQ_NOINLINE FAAQ_COLD static void enqueue_retry(FAAArrayQueue_t* q, void* item)
+{
+    faa_queue_enqueue(q, item);
+}
+
+FAAQ_NO_ZERO_REGS void faa_queue_enqueue(FAAArrayQueue_t* q, void* item)
 {
     if (item == nullptr || item == TAKEN) {
         return;
@@ -499,7 +603,18 @@ void faa_queue_enqueue(FAAArrayQueue_t* q, void* item)
         return;
     }
     faaq_slot_t* const s     = &faaq_tls.slots[0];
-    Node_t* const      ltail = (Node_t*)((uintptr_t)s->last_tail | s->dep); // see faaq_dep()
+    Node_t* const      lhead = s->last_head;
+#if defined(__x86_64__)
+    // Contended dedicated producers (enq_contended && last_head == nullptr) may
+    // execute an external contended RMW (e.g. an in-flight throttle) between
+    // calls. Dispatch-serializing before loading s->last_tail delays &ltail->enqidx
+    // address generation until older RMWs retire, preventing premature RFOs that
+    // get stolen before lock xadd executes, with zero cost on 1t, pc/2t, sym, or mix.
+    if (__builtin_expect(s->enq_contended && lhead == nullptr, 0)) {
+        __asm__ volatile("lfence" ::: "memory");
+    }
+#endif
+    Node_t* const ltail = (Node_t*)((uintptr_t)s->last_tail | s->dep); // see faaq_dep()
     if (ltail == nullptr) {
         enqueue_reattach(q, item);
         return;
@@ -510,6 +625,8 @@ void faa_queue_enqueue(FAAArrayQueue_t* q, void* item)
         enqueue_full(q, item, ltail, idx);
         return;
     }
+    s->enq_contended = (uint8_t)(idx != (size_t)s->enq_next);
+    s->enq_next      = (uint32_t)(idx + 1);
 
     size_t const physical_idx = (idx * FAA_STRIDE) & (FAA_BUFFER_SIZE - 1);
     void*        expected     = nullptr;
@@ -519,26 +636,33 @@ void faa_queue_enqueue(FAAArrayQueue_t* q, void* item)
                                                 memory_order_release,
                                                 memory_order_relaxed)) {
         // ltail stays cached (and protected) for the next call.
+        if (ltail == lhead) {
+            uint32_t const next_enq = (uint32_t)(idx + 1);
+            if (next_enq > s->enq_seen) {
+                s->enq_seen = next_enq;
+            }
+        }
         s->dep = faaq_dep(expected);
         return;
     }
     // A dequeuer gave up on this slot and poisoned it: claim a new index.
-    faa_queue_enqueue(q, item);
+    enqueue_retry(q, item);
 }
 
-__attribute__((noinline, cold)) static void* dequeue_reattach(FAAArrayQueue_t* q)
+FAAQ_NOINLINE FAAQ_COLD static void* dequeue_reattach(FAAArrayQueue_t* q)
 {
     faaq_slot_t* const s = &faaq_tls.slots[0];
     Node_t*            lhead;
     HAZPTR_PROTECT(lhead, &s->head_holder, &q->head);
-    s->last_head = lhead;
-    s->enq_seen  = 0;
-    s->deq_last  = 0;
+    s->last_head      = lhead;
+    s->enq_seen       = 0;
+    s->deq_last       = 0;
+    s->last_empty_deq = UINT32_MAX;
     return faa_queue_dequeue(q);
 }
 
 // The cached node is drained: move to the successor and retry, or report empty.
-__attribute__((noinline)) static void* dequeue_drained(FAAArrayQueue_t* q, Node_t* lhead)
+FAAQ_NOINLINE static void* dequeue_drained(FAAArrayQueue_t* q, Node_t* lhead)
 {
     faaq_slot_t* const     s = &faaq_tls.slots[0];
     hazptr_holder_t* const h = &s->head_holder;
@@ -587,7 +711,7 @@ __attribute__((noinline)) static void* dequeue_drained(FAAArrayQueue_t* q, Node_
 
 // The index is ours but its slot is still empty: the enqueuer that claimed it
 // has not stored yet, or, after a speculative claim, nobody has claimed it.
-__attribute__((noinline)) static void*
+FAAQ_NOINLINE static void*
 dequeue_wait(FAAArrayQueue_t* q, Node_t* lhead, size_t idx, size_t physical_idx, bool speculative)
 {
     faaq_slot_t* const s    = &faaq_tls.slots[0];
@@ -595,13 +719,17 @@ dequeue_wait(FAAArrayQueue_t* q, Node_t* lhead, size_t idx, size_t physical_idx,
 
     if (speculative) {
         size_t const enq_now = atomic_load_explicit(&lhead->enqidx, memory_order_seq_cst);
-        s->enq_seen          = enq_now;
+        s->enq_seen          = (uint32_t)(enq_now > FAA_BUFFER_SIZE ? FAA_BUFFER_SIZE : enq_now);
         if (idx >= enq_now) {
             // Nobody has claimed this index for an enqueue: poison it so a later
             // enqueue retries elsewhere, then take the checked path.
             item = atomic_exchange_explicit(
                 &lhead->items[physical_idx], TAKEN, memory_order_acquire);
-            return item != nullptr ? item : faa_queue_dequeue(q);
+            if (item != nullptr) {
+                s->dep = faaq_dep(item);
+                return item;
+            }
+            return faa_queue_dequeue(q);
         }
     }
 
@@ -615,10 +743,72 @@ dequeue_wait(FAAArrayQueue_t* q, Node_t* lhead, size_t idx, size_t physical_idx,
         // returns the old value, so it is never TAKEN.
         item = atomic_exchange_explicit(&lhead->items[physical_idx], TAKEN, memory_order_acquire);
     }
-    return item != nullptr ? item : faa_queue_dequeue(q);
+    if (item != nullptr) {
+        s->dep = faaq_dep(item);
+        return item;
+    }
+    return faa_queue_dequeue(q);
 }
 
-void* faa_queue_dequeue(FAAArrayQueue_t* q)
+// Repeated empty-poll / dedicated-consumer near-empty path kept out of line so
+// faa_queue_dequeue stays frame-free. Peeks the head item slot in Shared cache
+// state before touching lhead->enqidx, avoiding coherence storms on producers
+// in pc, and claims directly when non-empty to skip a second deqidx load.
+// Always validates deq >= enq && next == nullptr in seq_cst order before
+// returning nullptr so linearizability is exact.
+FAAQ_NO_ZERO_REGS FAAQ_NOINLINE static void*
+dequeue_empty_poll(FAAArrayQueue_t* q, Node_t* lhead, size_t deq)
+{
+    faaq_slot_t* const s    = &faaq_tls.slots[0];
+    size_t const       phys = (deq * FAA_STRIDE) & (FAA_BUFFER_SIZE - 1);
+    void*              peek = atomic_load_explicit(&lhead->items[phys], memory_order_acquire);
+    if (peek != nullptr && peek != TAKEN) {
+        s->enq_seen = (uint32_t)(deq + 1);
+        goto claim_now;
+    }
+#if FAAQ_SPIN_ITEM > 0
+    if (peek == nullptr) {
+        for (int spin = 0; spin < 24; spin++) {
+            cpu_relax();
+            peek = atomic_load_explicit(&lhead->items[phys], memory_order_acquire);
+            if (peek != nullptr) {
+                if (peek != TAKEN) {
+                    s->enq_seen = (uint32_t)(deq + 1);
+                    goto claim_now;
+                }
+                break;
+            }
+            if ((spin & 3) == 3 &&
+                atomic_load_explicit(&lhead->deqidx, memory_order_seq_cst) != deq) {
+                return faa_queue_dequeue(q);
+            }
+        }
+    }
+#endif
+    size_t const enq = atomic_load_explicit(&lhead->enqidx, memory_order_seq_cst);
+    s->enq_seen      = (uint32_t)(enq > FAA_BUFFER_SIZE ? FAA_BUFFER_SIZE : enq);
+    if (deq >= enq && atomic_load_explicit(&lhead->next, memory_order_acquire) == nullptr) {
+        s->last_empty_deq = (uint32_t)deq;
+        return nullptr;
+    }
+
+claim_now:;
+    size_t const idx = atomic_fetch_add_explicit(&lhead->deqidx, 1, memory_order_seq_cst);
+    if (idx >= FAA_BUFFER_SIZE) {
+        return dequeue_drained(q, lhead);
+    }
+    s->deq_last = (uint32_t)idx;
+
+    size_t const physical_idx = (idx * FAA_STRIDE) & (FAA_BUFFER_SIZE - 1);
+    void* const  item = atomic_load_explicit(&lhead->items[physical_idx], memory_order_acquire);
+    if (item == nullptr) {
+        return dequeue_wait(q, lhead, idx, physical_idx, false);
+    }
+    s->dep = faaq_dep(item);
+    return item;
+}
+
+FAAQ_NO_ZERO_REGS void* faa_queue_dequeue(FAAArrayQueue_t* q)
 {
     if (!slot_attached(q)) {
         return dequeue_miss(q);
@@ -631,7 +821,7 @@ void* faa_queue_dequeue(FAAArrayQueue_t* q)
 
     bool speculative = false;
 #if FAAQ_SPEC_CLAIM > 0
-    speculative = s->enq_seen > s->deq_last + FAAQ_SPEC_CLAIM;
+    speculative = s->enq_seen > s->deq_last + (uint32_t)FAAQ_SPEC_CLAIM;
 #endif
     if (!speculative) {
         // Empty check. The next == nullptr part is essential: a cached (or
@@ -642,20 +832,31 @@ void* faa_queue_dequeue(FAAArrayQueue_t* q)
         // enqidx only grows, so a value seen earlier on this node is a lower bound:
         // while deqidx is below it the queue is provably non-empty and the
         // enqueuers' hot line need not be read at all.
-        if (deq >= s->enq_seen) {
+        if (deq >= (size_t)s->enq_seen) {
+            if (__builtin_expect(
+                    (deq == (size_t)s->last_empty_deq ||
+                     (s->last_tail == nullptr && s->enq_seen > 0)) &&
+                        deq < FAA_BUFFER_SIZE,
+                    0)) {
+                return dequeue_empty_poll(q, lhead, deq);
+            }
             size_t const enq = atomic_load_explicit(&lhead->enqidx, memory_order_seq_cst);
-            s->enq_seen      = enq;
-            if (deq >= enq && atomic_load_explicit(&lhead->next, memory_order_acquire) == nullptr) {
+            s->enq_seen      = (uint32_t)(enq > FAA_BUFFER_SIZE ? FAA_BUFFER_SIZE : enq);
+            if (deq >= enq &&
+                atomic_load_explicit(&lhead->next, memory_order_acquire) == nullptr) {
+                if (deq < FAA_BUFFER_SIZE) {
+                    s->last_empty_deq = (uint32_t)deq;
+                }
                 return nullptr;
             }
         }
     }
 
     size_t const idx = atomic_fetch_add_explicit(&lhead->deqidx, 1, memory_order_seq_cst);
-    s->deq_last      = idx;
     if (idx >= FAA_BUFFER_SIZE) {
         return dequeue_drained(q, lhead);
     }
+    s->deq_last = (uint32_t)idx;
 
     size_t const physical_idx = (idx * FAA_STRIDE) & (FAA_BUFFER_SIZE - 1);
     // Fast path: the item is usually already there; no RMW needed, the index is
